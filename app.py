@@ -450,18 +450,87 @@ def _try_jsonld(soup, **_) -> Optional[int]:
         except Exception as e:
             logger.debug(f"[jsonld] {e}")
     return None
+
 def _try_woocommerce(soup, **_) -> Optional[int]:
+    """
+    WooCommerce + temas premium.
+    Busca primero en contenedores del producto principal usando
+    clases conocidas (incluyendo clases custom de Prido).
+    Evita capturar precios de productos relacionados.
+    """
     try:
+        def _precio_woo(el):
+            if not el: return None
+            txt = re.sub(r'[^\d\.,]', '', el.get_text().replace('\xa0', ''))
+            return limpiar_precio(txt)
+
+        # 1. Clases custom de Prido — precio principal del producto
+        #    prido-pi-price-main-wrap contiene el precio con descuento
+        for cls in ["prido-pi-price-main-wrap", "prido-pi-prices"]:
+            cont = soup.find(class_=cls)
+            if cont:
+                # Buscar primer woocommerce-Price-amount dentro del contenedor
+                amt = cont.find(class_="woocommerce-Price-amount")
+                if not amt:
+                    # Intentar extraer directo del texto del contenedor
+                    txt = cont.get_text(" ", strip=True)
+                    # Quedarse solo con el primer precio que aparezca
+                    m = re.search(r'\$([\d\.]+)', txt)
+                    if m:
+                        p = limpiar_precio(m.group(1))
+                        if p:
+                            logger.info("[woo/prido-custom] $" + str(p))
+                            return p
+                else:
+                    if not amt.find_parent("del"):
+                        p = _precio_woo(amt)
+                        if p:
+                            logger.info("[woo/prido-main] $" + str(p))
+                            return p
+
+        # 2. Buscar en contenedores genéricos del producto principal
+        for cls in ["summary entry-summary", "summary", "product-summary",
+                    "product__info", "woodmart-product-info",
+                    "product-info-main", "entry-summary"]:
+            cont = soup.find(class_=cls)
+            if not cont: continue
+            for span in cont.find_all(class_="woocommerce-Price-amount"):
+                if span.find_parent("del"): continue
+                p = _precio_woo(span)
+                if p:
+                    logger.info("[woo/summary:" + cls + "] $" + str(p))
+                    return p
+
+        # 3. Precio en oferta: <ins> con woocommerce-Price-amount
+        #    Solo el primero que esté ANTES de la sección de relacionados
+        rel = soup.find(class_=re.compile(r'related|upsell|mas.vendidos|prido-bs', re.I))
+        search_scope = soup if not rel else BeautifulSoup(
+            str(soup).split(str(rel))[0], "html.parser"
+        )
+        for ins in search_scope.find_all("ins"):
+            amount = ins.find(class_="woocommerce-Price-amount")
+            if amount:
+                p = _precio_woo(amount)
+                if p:
+                    logger.info("[woo/ins] $" + str(p))
+                    return p
+
+        # 4. Primer .price estándar, ignorando tachados
         c = soup.find(class_="price")
-        if not c: return None
-        cands = []
-        for span in c.find_all("span", class_="woocommerce-Price-amount"):
-            if span.find_parent("del"): continue
-            p = limpiar_precio(limpiar_texto(span.get_text()))
-            if p: cands.append(p)
-        return min(cands) if cands else None
+        if c:
+            cands = []
+            for span in c.find_all(class_="woocommerce-Price-amount"):
+                if span.find_parent("del"): continue
+                p = _precio_woo(span)
+                if p: cands.append(p)
+            if cands:
+                logger.info("[woo/price] $" + str(min(cands)))
+                return min(cands)
+
     except Exception as e:
-        logger.debug(f"[woo] {e}"); return None
+        logger.debug("[woo] " + str(e))
+    return None
+
 def _try_shopify(soup, **_) -> Optional[int]:
     try:
         for s in soup.find_all("script"):
@@ -471,12 +540,14 @@ def _try_shopify(soup, **_) -> Optional[int]:
     except Exception as e:
         logger.debug(f"[shopify] {e}")
     return None
+
 def _try_meta(soup, **_) -> Optional[int]:
     try:
         meta = soup.find("meta", property="product:price:amount")
         if meta and meta.get("content"): return limpiar_precio(meta["content"])
     except: pass
     return None
+
 def _try_easy(html, url, **_) -> Optional[int]:
     if "easy.cl" not in url: return None
     try:
@@ -490,6 +561,66 @@ def _try_easy(html, url, **_) -> Optional[int]:
                 if p: cands.append(p)
         return min(cands) if cands else None
     except: return None
+
+def _try_magento_price_text(soup, **_) -> Optional[int]:
+    """
+    Magento con precio en texto plano (ej: vicca.cl).
+    Elimina bloques de productos relacionados antes de buscar.
+    Si el texto dice '+ IVA', multiplica el precio por 1.19.
+    """
+    def _extraer_precio_magento(el):
+        if not el: return None
+        txt_completo = el.get_text(" ", strip=True)
+        tiene_iva = bool(re.search(r'\+\s*IVA', txt_completo, re.IGNORECASE))
+        # Cortar en el primer "+" o "IVA"
+        txt = re.split(r'\+|IVA|incl', txt_completo, flags=re.IGNORECASE)[0]
+        txt = re.sub(r'[^\d\.,]', '', txt)
+        p = limpiar_precio(txt)
+        if p and tiene_iva:
+            p = int(round(p * 1.19))
+            logger.info("[magento/+IVA x1.19] $" + str(p))
+        return p if p and MIN_PRECIO <= p <= MAX_PRECIO else None
+
+    try:
+        soup_clean = BeautifulSoup(str(soup), "html.parser")
+
+        # Remover bloques de productos relacionados / upsell
+        for bloque in soup_clean.find_all(class_=re.compile(
+            r"related|upsell|crosssell|productos-relacionados|block-related|"
+            r"products-related|widget-product|product-items|slick-slide",
+            re.IGNORECASE
+        )):
+            bloque.decompose()
+
+        # Buscar en contenedor principal del producto
+        for cls in [
+            "product-info-price", "product-info-main",
+            "product-essential", "productView-price", "product-shop",
+        ]:
+            container = soup_clean.find(class_=re.compile(cls, re.IGNORECASE))
+            if container:
+                # Buscar price-box primero (Magento 1), luego .price genérico
+                for price_cls in ["price-box", "price"]:
+                    pb = container.find(class_=price_cls)
+                    if pb:
+                        p = _extraer_precio_magento(pb)
+                        if p:
+                            logger.info("[magento_price_text/" + cls + "] $" + str(p))
+                            return p
+
+        # Fallback: primer price-box o .price en página limpia
+        for price_cls in ["price-box", "price"]:
+            el = soup_clean.find(class_=price_cls)
+            if el:
+                p = _extraer_precio_magento(el)
+                if p:
+                    logger.info("[magento_price_text/first-" + price_cls + "] $" + str(p))
+                    return p
+
+    except Exception as e:
+        logger.debug("[magento_price_text] " + str(e))
+    return None
+
 def _try_magento(soup, **_) -> Optional[int]:
     try:
         cands = [limpiar_precio(t.get("data-price-amount"))
@@ -497,20 +628,33 @@ def _try_magento(soup, **_) -> Optional[int]:
         cands = [p for p in cands if p]
         return min(cands) if cands else None
     except: return None
+
 def _try_fallback(soup, **_) -> Optional[int]:
     try:
-        cands = [limpiar_precio(e) for e in re.findall(r'\$\s?\d[\d\.\,]*', soup.get_text(" "))]
+        texto = soup.get_text(" ")
+        tiene_iva = bool(re.search(r'\+\s*IVA', texto, re.IGNORECASE))
+        cands = [limpiar_precio(e) for e in re.findall(r'\$\s?\d[\d\.\,]*', texto)]
         cands = sorted([p for p in cands if p])
-        return cands[len(cands)//2] if cands else None
+        if not cands: return None
+        p = cands[len(cands)//2]
+        if p and tiene_iva:
+            p = int(round(p * 1.19))
+        return p if p and MIN_PRECIO <= p <= MAX_PRECIO else None
     except: return None
+
+# ── ORDEN DE ESTRATEGIAS ──────────────────────────────────────────────────────
+# Fixes incluidos:
+#   - _try_woocommerce: prioriza <ins> (oferta) y busca en summary del producto
+#   - _try_magento_price_text: elimina relacionados antes de buscar (vicca.cl)
 ESTRATEGIAS = [
-    ("JSON-LD",     _try_jsonld),
-    ("WooCommerce", _try_woocommerce),
-    ("Shopify",     _try_shopify),
-    ("Meta",        _try_meta),
-    ("Easy",        _try_easy),
-    ("Magento",     _try_magento),
-    ("Fallback",    _try_fallback),
+    ("JSON-LD",             _try_jsonld),
+    ("WooCommerce",         _try_woocommerce),          # FIX prido.cl y WooCommerce con descuento
+    ("Shopify",             _try_shopify),
+    ("Meta",                _try_meta),
+    ("Easy",                _try_easy),
+    ("Magento Price Text",  _try_magento_price_text),   # FIX vicca.cl y Magento texto plano
+    ("Magento",             _try_magento),
+    ("Fallback",            _try_fallback),
 ]
 
 PLAYWRIGHT_DOMAINS = [
@@ -981,6 +1125,7 @@ def _rpt_resumen_sku(wb, df, df_excel):
         precios_comp = [float(p) for p in grp["_precio_comp"].dropna().tolist() if p]
         prom_comp  = int(sum(precios_comp)/len(precios_comp)) if precios_comp else None
         min_comp   = min(precios_comp) if precios_comp else None
+        max_comp   = max(precios_comp) if precios_comp else None
         rival_min  = "—"
         if min_comp:
             fila_min = grp[grp["_precio_comp"] == min_comp]
@@ -1564,3 +1709,4 @@ else:
             <div class="empty-text">Presiona <strong>Actualizar Precios</strong> para comenzar el monitoreo</div>
         </div>
         """, unsafe_allow_html=True)
+        
