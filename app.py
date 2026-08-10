@@ -38,6 +38,7 @@ RUTA_EXCEL      = "base_precios.xlsx"
 import threading
 import pickle
 import os
+import random
 _playwright_sem = threading.Semaphore(3)
 DB_PATH         = "historial_precios.db"
 import base64
@@ -115,11 +116,15 @@ MIN_PRECIO      = 1_000
 MAX_PRECIO      = 10_000_000
 MAX_WORKERS     = 8
 REQUEST_TIMEOUT = 20
-CACHE_TTL       = 600
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     "Accept-Language": "es-CL,es;q=0.9"
 }
+
+MAX_PER_DOMAIN          = 2               # máx. requests simultáneos a un mismo dominio (evita gatillar anti-bot tipo Cloudflare)
+MAX_REINTENTOS_BLOQUEO  = 3                # reintentos con backoff si el sitio responde con un código de bloqueo
+CODIGOS_BLOQUEO         = (403, 406, 429, 503)
+CLOUDSCRAPER_DOMAINS    = ["ripley.cl", "falabella.com", "form.cl"]
 
 SSL_IGNORE_DOMAINS = [
     "interlight.cl",
@@ -280,9 +285,9 @@ def historial_sku(sku: str) -> pd.DataFrame:
 init_db()
 
 # ── SNAPSHOT helpers (Supabase) ─────────────────────────────────────────────
-def guardar_snapshot(df_final: pd.DataFrame, timestamp: str):
+def guardar_snapshot(df_final: pd.DataFrame, timestamp: str, df_propio: pd.DataFrame = None):
     try:
-        data_b64 = base64.b64encode(pickle.dumps({"df_final": df_final, "timestamp": timestamp})).decode()
+        data_b64 = base64.b64encode(pickle.dumps({"df_final": df_final, "timestamp": timestamp, "df_propio": df_propio})).decode()
         sb = _get_supabase()
         if sb:
             sb.table("snapshots").delete().neq("id", 0).execute()
@@ -297,16 +302,16 @@ def cargar_snapshot() -> tuple:
     try:
         sb = _get_supabase()
         if not sb:
-            return None, None
+            return None, None, None
         res = sb.table("snapshots").select("ts,data").order("created_at", desc=True).limit(1).execute()
         if not res.data:
-            return None, None
+            return None, None, None
         row = res.data[0]
         payload = pickle.loads(base64.b64decode(row["data"]))
-        return payload.get("df_final"), payload.get("timestamp", "")
+        return payload.get("df_final"), payload.get("timestamp", ""), payload.get("df_propio")
     except Exception as e:
         logger.warning(f"[snapshot] No se pudo cargar: {e}")
-        return None, None
+        return None, None, None
 
 # ── PRECIOS EDITADOS en Supabase (persistentes) ────────────────────────────
 def _cargar_precios_editados_sb() -> dict:
@@ -398,13 +403,42 @@ def get_empresa(url: str) -> str:
 # ─────────────────────────────────────────────
 # Request unificado con manejo SSL + retry
 # ─────────────────────────────────────────────
+_domain_semaphores: dict = {}
+_domain_sem_lock = threading.Lock()
+
+def _get_domain_semaphore(url: str) -> threading.Semaphore:
+    """Limita cuántos requests simultáneos se hacen a un mismo dominio (evita gatillar anti-bot)."""
+    dominio = urlparse(url).netloc.lower()
+    with _domain_sem_lock:
+        sem = _domain_semaphores.get(dominio)
+        if sem is None:
+            sem = threading.Semaphore(MAX_PER_DOMAIN)
+            _domain_semaphores[dominio] = sem
+        return sem
+
+_cloudscraper_sessions: dict = {}
+_cloudscraper_lock = threading.Lock()
+
+def _get_cloudscraper_session(dominio: str):
+    """Reutiliza la misma sesión de cloudscraper por dominio en vez de crear una nueva por request
+    (evita resolver el challenge de Cloudflare una y otra vez)."""
+    with _cloudscraper_lock:
+        s = _cloudscraper_sessions.get(dominio)
+        if s is None:
+            s = cloudscraper.create_scraper(
+                browser={"browser": "chrome", "platform": "windows", "mobile": False}
+            )
+            _cloudscraper_sessions[dominio] = s
+        return s
+
 def _hacer_request(url: str):
     no_verify = any(d in url for d in SSL_IGNORE_DOMAINS)
-    if any(x in url for x in ["ripley.cl", "falabella.com"]):
-        s = cloudscraper.create_scraper(
-            browser={"browser": "chrome", "platform": "windows", "mobile": False}
-        )
-        return s.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT, verify=not no_verify)
+    dominio_cs = next((d for d in CLOUDSCRAPER_DOMAINS if d in url), None)
+    if dominio_cs and cloudscraper:
+        # cloudscraper arma su propio contexto TLS (fingerprint de Chrome real);
+        # pasarle verify=False choca con urllib3 moderno, así que siempre verifica el certificado.
+        s = _get_cloudscraper_session(dominio_cs)
+        return s.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
     if "sodimac.falabella.com" in url or "sodimac.cl" in url:
         try:
             return requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT, verify=not no_verify)
@@ -424,6 +458,32 @@ def _hacer_request(url: str):
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
         logger.warning(f"[SSL retry automático] {url[:70]}")
         return requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT, verify=False)
+
+def _hacer_request_con_reintentos(url: str):
+    """
+    Envuelve _hacer_request con:
+      - límite de concurrencia por dominio (MAX_PER_DOMAIN)
+      - jitter antes de cada intento, para no golpear en ráfaga
+      - reintentos con backoff exponencial cuando el sitio responde
+        con un código típico de bloqueo/anti-bot (403/406/429/503)
+    """
+    sem = _get_domain_semaphore(url)
+    with sem:
+        backoff = 2.0
+        r = None
+        for intento in range(1, MAX_REINTENTOS_BLOQUEO + 1):
+            time.sleep(random.uniform(0.1, 0.4))
+            r = _hacer_request(url)
+            if r.status_code not in CODIGOS_BLOQUEO:
+                return r
+            if intento < MAX_REINTENTOS_BLOQUEO:
+                logger.warning(
+                    f"[{r.status_code} intento {intento}/{MAX_REINTENTOS_BLOQUEO}] "
+                    f"reintentando en {backoff:.0f}s <- {url[:70]}"
+                )
+                time.sleep(backoff)
+                backoff *= 2
+        return r
 
 # ─────────────────────────────────────────────
 # ESTRATEGIAS SCRAPING
@@ -914,12 +974,12 @@ def _extraer_imagen(soup, url) -> Optional[str]:
 # ─────────────────────────────────────────────
 # SCRAPER
 # ─────────────────────────────────────────────
-@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def _scrape_con_requests_cached(url: str) -> ResultadoScrape:
     empresa = get_empresa(url)
     try:
-        r = _hacer_request(url)
-        if r.status_code in (403, 406, 429, 503):
+        r = _hacer_request_con_reintentos(url)
+        if r.status_code in CODIGOS_BLOQUEO:
+            logger.warning(f"[bloqueado tras {MAX_REINTENTOS_BLOQUEO} intentos, HTTP {r.status_code}] {url[:70]}")
             return ResultadoScrape(url=url, estado="bloqueado", empresa=empresa)
         soup = BeautifulSoup(r.text, "html.parser")
         og = soup.find("meta", property="og:title")
@@ -1010,6 +1070,11 @@ def r_cambio(precio_actual: Optional[int], precio_prev: Optional[int]) -> str:
     if precio_actual > precio_prev: return f'<span class="price-up">↑ subió ${fmt(precio_actual - precio_prev)}</span>'
     if precio_actual < precio_prev: return f'<span class="price-down">↓ bajó ${fmt(precio_prev - precio_actual)}</span>'
     return ""
+def r_dif_propio(dif: Optional[int]) -> str:
+    if dif is None:  return '<span class="status-none">sin datos</span>'
+    if dif > 0:      return f'<span class="dif-mas">▲ +{fmt(dif)}</span>'
+    if dif < 0:      return f'<span class="dif-mas">▼ -{fmt(abs(dif))}</span>'
+    return '<span class="dif-igual" style="color:var(--green);font-weight:700">= 0</span>'
 def _r_margen(margen_pct, precio_form: Optional[int]) -> str:
     if precio_form is None or margen_pct is None or margen_pct == "":
         return '<span class="status-none">—</span>'
@@ -1180,6 +1245,42 @@ def generar_reporte(df_final: pd.DataFrame, df_excel: pd.DataFrame) -> bytes:
     wb = Workbook()
     _rpt_tabla(wb, df_final)
     _rpt_resumen_sku(wb, df_final, df_excel)
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
+    return buf.getvalue()
+
+def generar_reporte_propio(df_propio: pd.DataFrame) -> bytes:
+    wb = Workbook()
+    ws = wb.active; ws.title = "Auditoria Precio Form"; ws.sheet_view.showGridLines = False
+    hdrs = ["SKU", "Rubro", "Producto", "Precio Consolidado", "Precio Form Web", "Estado"]
+    r = 1
+    for ci, h in enumerate(hdrs, 1):
+        c = ws.cell(row=r, column=ci, value=h)
+        c.font = _xfont(True, _BK, 9); c.fill = _xfill(_Y)
+        c.alignment = _xalign("center"); c.border = _xborder(_Y)
+    _xrh(ws, r, 22)
+    for i, (_, row) in enumerate(df_propio.iterrows()):
+        r += 1; bg = _GL if i % 2 == 0 else _W
+        estado = row.get("_estado", "")
+        vals = [
+            row.get("_sku", ""), row.get("_rubro", ""), _xstrip(str(row.get("_nombre", ""))),
+            row.get("_precio_ref") if row.get("_precio_ref") is not None else "—",
+            row.get("_precio_pub") if row.get("_precio_pub") is not None else "—",
+            estado,
+        ]
+        for ci, v in enumerate(vals, 1):
+            c = ws.cell(row=r, column=ci, value=v)
+            c.fill = _xfill(bg); c.border = _xborder()
+            c.alignment = _xalign("center" if ci in (4, 5, 6) else "left")
+            if ci in (4, 5) and isinstance(v, (int, float)):
+                c.font = _xfont(size=8); c.number_format = '$#,##0'
+            elif ci == 6:
+                color = _GN if v == "Igual" else _RD if v in ("Mayor precio", "Menor precio") else _GM
+                c.font = _xfont(size=8, bold=True, color=color)
+            else:
+                c.font = _xfont(size=8)
+        _xrh(ws, r, 15)
+    ws.freeze_panes = "A2"; ws.auto_filter.ref = f"A1:F{r}"
+    _xcw(ws, {"A": 14, "B": 16, "C": 40, "D": 16, "E": 16, "F": 14})
     buf = io.BytesIO(); wb.save(buf); buf.seek(0)
     return buf.getvalue()
 
@@ -1396,10 +1497,11 @@ st.markdown(f"""
 # ─────────────────────────────────────────────
 if MODO_VISTA:
     if "df_final" not in st.session_state:
-        _df_snap, _ts_snap = cargar_snapshot()
+        _df_snap, _ts_snap, _df_propio_snap = cargar_snapshot()
         if _df_snap is not None:
             st.session_state["df_final"]  = _df_snap
             st.session_state["timestamp"] = _ts_snap
+            st.session_state["df_propio"] = _df_propio_snap
             st.session_state["sku_modal"] = None
     ts_snap = st.session_state.get("timestamp", "—")
     st.markdown(f"""
@@ -1442,7 +1544,6 @@ st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
 # PROCESO DE SCRAPE
 # ─────────────────────────────────────────────
 if actualizar:
-    _scrape_con_requests_cached.clear()
     todas_urls = set()
     for _, row in df.iterrows():
         if pd.notna(row.get("Link_Nuestro")): todas_urls.add(str(row["Link_Nuestro"]))
@@ -1451,7 +1552,7 @@ if actualizar:
     barra = st.progress(0, text="Scrapeando en paralelo…")
     cache_res = scrape_paralelo(list(todas_urls), lambda p: barra.progress(p, text=f"Scrapeando… {int(p*100)}%"))
     barra.progress(1.0, text="¡Listo!")
-    filas = []; filas_db = []
+    filas = []; filas_db = []; filas_propio = []
     for _, row in df.iterrows():
         sku       = limpiar_texto(row.get("SKU",""))
         nom_excel = limpiar_texto(row.get("Nombre",""))
@@ -1459,6 +1560,39 @@ if actualizar:
         url_form  = str(row.get("Link_Nuestro","")) if pd.notna(row.get("Link_Nuestro")) else ""
         res_form  = cache_res.get(url_form, ResultadoScrape(url=url_form))
         filas_db.append({"sku":sku,"url":url_form,"empresa":"Nosotros","precio":res_form.precio_num,"estado":res_form.estado})
+
+        precio_ref = row.get("Precio")
+        try:
+            precio_ref = int(round(float(precio_ref))) if pd.notna(precio_ref) else None
+        except (ValueError, TypeError):
+            precio_ref = None
+        precio_pub = res_form.precio_num
+        if precio_ref is None or precio_pub is None:
+            estado_propio = "Sin datos"
+            dif_propio = None
+        elif precio_pub == precio_ref:
+            estado_propio = "Igual"
+            dif_propio = 0
+        elif precio_pub > precio_ref:
+            estado_propio = "Mayor precio"
+            dif_propio = precio_pub - precio_ref
+        else:
+            estado_propio = "Menor precio"
+            dif_propio = precio_pub - precio_ref
+        filas_propio.append({
+            "_sku": sku, "_nombre": nom_excel or res_form.nombre or sku, "_rubro": rubro,
+            "_precio_ref": precio_ref, "_precio_pub": precio_pub, "_dif": dif_propio, "_estado": estado_propio,
+            "_url_form": url_form, "_imagen": res_form.imagen,
+            "_busqueda": f"{sku} {nom_excel or ''} {res_form.nombre or ''} {rubro or ''}".lower(),
+            "Foto":              r_img(res_form.imagen, url_form, 44),
+            "SKU":               f'<span class="sku-btn" data-sku="{sku}">{sku}</span>' if sku else "",
+            "Rubro":             f'<span class="rubro-tag">{rubro}</span>' if rubro else "",
+            "Producto":          r_nombre(nom_excel or res_form.nombre, url_form),
+            "Precio Esperado":   r_precio(("$" + fmt(precio_ref)) if precio_ref else None),
+            "Precio Publicado":  r_precio(res_form.precio_txt, nuestro=True),
+            "Estado":            r_dif_propio(dif_propio),
+        })
+
         for col in columnas_comp:
             url_comp = str(row.get(col,"")) if pd.notna(row.get(col)) else ""
             if not url_comp: continue
@@ -1507,9 +1641,10 @@ if actualizar:
                 _df_nuevo.at[idx_r, "Diferencia"] = r_dif(dif_nueva)
 
     st.session_state["df_final"]  = _df_nuevo
+    st.session_state["df_propio"] = pd.DataFrame(filas_propio)
     st.session_state["timestamp"] = _ts_nuevo
     st.session_state["sku_modal"] = None
-    guardar_snapshot(_df_nuevo, _ts_nuevo)
+    guardar_snapshot(_df_nuevo, _ts_nuevo, st.session_state["df_propio"])
     st.rerun()
 
 # ─────────────────────────────────────────────
@@ -1527,6 +1662,9 @@ if "df_final" in st.session_state:
     mas_caros = int((df_vis["_dif_num"] > 0).sum())
     mas_bar   = int((df_vis["_dif_num"] < 0).sum())
     sin_p     = int(df_vis["_precio_comp"].isna().sum())
+
+    # ── MONITOREO DE PRECIO COMPETENCIA ──────────────────────────────────────
+    st.markdown('<div class="section-title">🏬 Monitoreo de Precio Competencia</div>', unsafe_allow_html=True)
     st.markdown(f"""
     <div class="metrics-row">
         <div class="metric-card yellow"><div class="metric-label">Comparaciones</div><div class="metric-value">{total}</div><div class="metric-sub">filas visibles</div></div>
@@ -1535,6 +1673,80 @@ if "df_final" in st.session_state:
         <div class="metric-card gray"><div class="metric-label">Sin precio</div><div class="metric-value" style="color:#aaa">{sin_p}</div><div class="metric-sub">no scrapeados</div></div>
     </div>
     """, unsafe_allow_html=True)
+
+    # ── MONITOREO DE PRECIO FORM (auditoría propia) ─────────────────────────
+    _df_propio = st.session_state.get("df_propio")
+    if _df_propio is not None and not _df_propio.empty:
+        df_propio_vis = _df_propio.copy()
+        igual_p = int((df_propio_vis["_estado"] == "Igual").sum())
+        mayor_p = int((df_propio_vis["_estado"] == "Mayor precio").sum())
+        menor_p = int((df_propio_vis["_estado"] == "Menor precio").sum())
+        sd_p    = int((df_propio_vis["_estado"] == "Sin datos").sum())
+
+        st.markdown('<div class="section-title">🔍 Monitoreo de Precio Form (Auditoría Propia)</div>', unsafe_allow_html=True)
+        st.markdown(f"""
+        <div class="metrics-row">
+            <div class="metric-card green"><div class="metric-label">Igual</div><div class="metric-value" style="color:#1a9e6e">{igual_p}</div><div class="metric-sub">coincide con el consolidado</div></div>
+            <div class="metric-card yellow"><div class="metric-label">Mayor precio</div><div class="metric-value">{mayor_p}</div><div class="metric-sub">publicado &gt; consolidado</div></div>
+            <div class="metric-card red"><div class="metric-label">Menor precio</div><div class="metric-value" style="color:#d93a3a">{menor_p}</div><div class="metric-sub">publicado &lt; consolidado</div></div>
+            <div class="metric-card gray"><div class="metric-label">Sin datos</div><div class="metric-value" style="color:#aaa">{sd_p}</div><div class="metric-sub">falta precio ref. o scrape</div></div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        col_fp1, col_fp2, col_fp3, col_fp4 = st.columns([2, 2, 3, 1.3])
+        with col_fp1:
+            filtro_rubro_p = st.multiselect("Rubro", rubros_disponibles, placeholder="Todos los rubros", key="filtro_rubro_propio")
+        with col_fp2:
+            filtro_estado_p = st.selectbox("Estado", ["Todos", "Mayor precio", "Menor precio", "Igual", "Sin datos"], key="filtro_estado_propio")
+        with col_fp3:
+            busqueda_p = st.text_input("Buscar SKU o producto", placeholder="Ej: silla wishbone", key="busqueda_propio")
+        with col_fp4:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            st.download_button(
+                "⬇ Descargar",
+                data=generar_reporte_propio(_df_propio),
+                file_name=f"auditoria_precio_form_{time.strftime('%Y%m%d_%H%M')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_propio", use_container_width=True,
+            )
+
+        if filtro_rubro_p:            df_propio_vis = df_propio_vis[df_propio_vis["_rubro"].isin(filtro_rubro_p)]
+        if filtro_estado_p != "Todos": df_propio_vis = df_propio_vis[df_propio_vis["_estado"] == filtro_estado_p]
+        if busqueda_p:                 df_propio_vis = df_propio_vis[df_propio_vis["_busqueda"].str.contains(busqueda_p.lower(), na=False)]
+
+        if df_propio_vis.empty:
+            st.markdown('<div class="status-none" style="padding:12px 0 20px">Sin resultados para los filtros seleccionados.</div>', unsafe_allow_html=True)
+        else:
+            filas_html = "".join(
+                f"""<tr style="background:{'var(--surface2)' if i % 2 == 0 else 'var(--surface)'}">
+                    <td style="padding:6px 10px;border-bottom:1px solid var(--gray-line)">{r['Foto']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line)">{r['SKU']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line)">{r['Rubro']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line)">{r['Producto']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line);text-align:center">{r['Precio Esperado']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line);text-align:center">{r['Precio Publicado']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line);text-align:center">{r['Estado']}</td>
+                </tr>"""
+                for i, (_, r) in enumerate(df_propio_vis.iterrows())
+            )
+            st.markdown(f"""
+            <div style="overflow-y:auto;max-height:475px;background:var(--surface);border:1px solid var(--gray-line);border-radius:10px;margin-bottom:24px">
+            <table style="width:100%;border-collapse:collapse;font-size:0.85rem">
+                <thead>
+                    <tr style="background:var(--surface2)">
+                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Foto</th>
+                        <th style="padding:8px 10px;text-align:left;position:sticky;top:0;background:var(--surface2)">SKU</th>
+                        <th style="padding:8px 10px;text-align:left;position:sticky;top:0;background:var(--surface2)">Rubro</th>
+                        <th style="padding:8px 10px;text-align:left;position:sticky;top:0;background:var(--surface2)">Producto</th>
+                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Precio Consolidado</th>
+                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Precio Form Web</th>
+                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Diferencia</th>
+                    </tr>
+                </thead>
+                <tbody>{filas_html}</tbody>
+            </table>
+            </div>
+            """, unsafe_allow_html=True)
 
     import streamlit.components.v1 as components
 
@@ -1709,4 +1921,3 @@ else:
             <div class="empty-text">Presiona <strong>Actualizar Precios</strong> para comenzar el monitoreo</div>
         </div>
         """, unsafe_allow_html=True)
-        
