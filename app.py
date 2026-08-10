@@ -1518,26 +1518,9 @@ if MODO_VISTA:
         </div>
     </div>
     """, unsafe_allow_html=True)
-    col_rubro, col_emp, col_dif = st.columns([2, 2, 2])
     actualizar = False
 else:
-    col_btn, col_rubro, col_emp, col_dif = st.columns([1.2, 2, 2, 2])
-    with col_btn:
-        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        actualizar = st.button("⟳  Actualizar Precios", use_container_width=True)
-
-with col_rubro:
-    filtro_rubro = st.multiselect("Rubro", rubros_disponibles, placeholder="Todos los rubros")
-with col_emp:
-    todas_empresas = sorted({
-        get_empresa(str(row[col]))
-        for _, row in df.iterrows()
-        for col in columnas_comp
-        if pd.notna(row.get(col))
-    })
-    filtro_empresa = st.multiselect("Tienda", todas_empresas, placeholder="Todas las tiendas")
-with col_dif:
-    filtro_dif = st.selectbox("Diferencia", ["Todos","Nosotros más caros que la competencia","Nosotros más baratos que la competencia","Igual"])
+    actualizar = st.button("⟳  Actualizar Precios")
 st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
@@ -1651,17 +1634,12 @@ if actualizar:
 # MOSTRAR TABLA
 # ─────────────────────────────────────────────
 if "df_final" in st.session_state:
-    df_vis = st.session_state["df_final"].copy()
-    if filtro_rubro:    df_vis = df_vis[df_vis["_rubro"].isin(filtro_rubro)]
-    if filtro_empresa:  df_vis = df_vis[df_vis["_empresa"].isin(filtro_empresa)]
-    if filtro_dif == "Nosotros más caros que la competencia":     df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] > 0)]
-    elif filtro_dif == "Nosotros más baratos que la competencia": df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] < 0)]
-    elif filtro_dif == "Igual":            df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] == 0)]
+    df_vis_total = st.session_state["df_final"].copy()
 
-    total     = len(df_vis)
-    mas_caros = int((df_vis["_dif_num"] > 0).sum())
-    mas_bar   = int((df_vis["_dif_num"] < 0).sum())
-    sin_p     = int(df_vis["_precio_comp"].isna().sum())
+    total     = len(df_vis_total)
+    mas_caros = int((df_vis_total["_dif_num"] > 0).sum())
+    mas_bar   = int((df_vis_total["_dif_num"] < 0).sum())
+    sin_p     = int(df_vis_total["_precio_comp"].isna().sum())
 
     # ── MONITOREO DE PRECIO COMPETENCIA ──────────────────────────────────────
     st.markdown('<div class="section-title">🏬 Monitoreo de Precio Competencia</div>', unsafe_allow_html=True)
@@ -1674,104 +1652,56 @@ if "df_final" in st.session_state:
     </div>
     """, unsafe_allow_html=True)
 
-    # ── MONITOREO DE PRECIO FORM (auditoría propia) ─────────────────────────
-    _df_propio = st.session_state.get("df_propio")
-    if _df_propio is not None and not _df_propio.empty:
-        df_propio_vis = _df_propio.copy()
-        igual_p = int((df_propio_vis["_estado"] == "Igual").sum())
-        mayor_p = int((df_propio_vis["_estado"] == "Mayor precio").sum())
-        menor_p = int((df_propio_vis["_estado"] == "Menor precio").sum())
-        sd_p    = int((df_propio_vis["_estado"] == "Sin datos").sum())
-
-        st.markdown('<div class="section-title">🔍 Monitoreo de Precio Form (Auditoría Propia)</div>', unsafe_allow_html=True)
-        st.markdown(f"""
-        <div class="metrics-row">
-            <div class="metric-card green"><div class="metric-label">Igual</div><div class="metric-value" style="color:#1a9e6e">{igual_p}</div><div class="metric-sub">coincide con el consolidado</div></div>
-            <div class="metric-card yellow"><div class="metric-label">Mayor precio</div><div class="metric-value">{mayor_p}</div><div class="metric-sub">publicado &gt; consolidado</div></div>
-            <div class="metric-card red"><div class="metric-label">Menor precio</div><div class="metric-value" style="color:#d93a3a">{menor_p}</div><div class="metric-sub">publicado &lt; consolidado</div></div>
-            <div class="metric-card gray"><div class="metric-label">Sin datos</div><div class="metric-value" style="color:#aaa">{sd_p}</div><div class="metric-sub">falta precio ref. o scrape</div></div>
-        </div>
-        """, unsafe_allow_html=True)
-
-        col_fp1, col_fp2, col_fp3, col_fp4 = st.columns([2, 2, 3, 1.3])
-        with col_fp1:
-            filtro_rubro_p = st.multiselect("Rubro", rubros_disponibles, placeholder="Todos los rubros", key="filtro_rubro_propio")
-        with col_fp2:
-            filtro_estado_p = st.selectbox("Estado", ["Todos", "Mayor precio", "Menor precio", "Igual", "Sin datos"], key="filtro_estado_propio")
-        with col_fp3:
-            busqueda_p = st.text_input("Buscar SKU o producto", placeholder="Ej: silla wishbone", key="busqueda_propio")
-        with col_fp4:
-            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-            st.download_button(
-                "⬇ Descargar",
-                data=generar_reporte_propio(_df_propio),
-                file_name=f"auditoria_precio_form_{time.strftime('%Y%m%d_%H%M')}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="dl_propio", use_container_width=True,
-            )
-
-        if filtro_rubro_p:            df_propio_vis = df_propio_vis[df_propio_vis["_rubro"].isin(filtro_rubro_p)]
-        if filtro_estado_p != "Todos": df_propio_vis = df_propio_vis[df_propio_vis["_estado"] == filtro_estado_p]
-        if busqueda_p:                 df_propio_vis = df_propio_vis[df_propio_vis["_busqueda"].str.contains(busqueda_p.lower(), na=False)]
-
-        if df_propio_vis.empty:
-            st.markdown('<div class="status-none" style="padding:12px 0 20px">Sin resultados para los filtros seleccionados.</div>', unsafe_allow_html=True)
-        else:
-            filas_html = "".join(
-                f"""<tr style="background:{'var(--surface2)' if i % 2 == 0 else 'var(--surface)'}">
-                    <td style="padding:6px 10px;border-bottom:1px solid var(--gray-line)">{r['Foto']}</td>
-                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line)">{r['SKU']}</td>
-                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line)">{r['Rubro']}</td>
-                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line)">{r['Producto']}</td>
-                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line);text-align:center">{r['Precio Esperado']}</td>
-                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line);text-align:center">{r['Precio Publicado']}</td>
-                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line);text-align:center">{r['Estado']}</td>
-                </tr>"""
-                for i, (_, r) in enumerate(df_propio_vis.iterrows())
-            )
-            st.markdown(f"""
-            <div style="overflow-y:auto;max-height:475px;background:var(--surface);border:1px solid var(--gray-line);border-radius:10px;margin-bottom:24px">
-            <table style="width:100%;border-collapse:collapse;font-size:0.85rem">
-                <thead>
-                    <tr style="background:var(--surface2)">
-                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Foto</th>
-                        <th style="padding:8px 10px;text-align:left;position:sticky;top:0;background:var(--surface2)">SKU</th>
-                        <th style="padding:8px 10px;text-align:left;position:sticky;top:0;background:var(--surface2)">Rubro</th>
-                        <th style="padding:8px 10px;text-align:left;position:sticky;top:0;background:var(--surface2)">Producto</th>
-                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Precio Consolidado</th>
-                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Precio Form Web</th>
-                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Diferencia</th>
-                    </tr>
-                </thead>
-                <tbody>{filas_html}</tbody>
-            </table>
-            </div>
-            """, unsafe_allow_html=True)
-
     import streamlit.components.v1 as components
 
     _precios_ed = st.session_state.get("precios_editados", {})
-    for _idx_v, _row_v in df_vis.iterrows():
+    for _idx_v, _row_v in df_vis_total.iterrows():
         _key_v = (str(_row_v.get("_sku","")), str(_row_v.get("_empresa","")))
         if _key_v in _precios_ed:
             _pc_v = _precios_ed[_key_v]
             _pf_v = _row_v.get("_precio_form")
             _dif_v = (_pf_v - _pc_v) if _pf_v and _pc_v else None
-            df_vis.at[_idx_v, "_precio_comp"] = _pc_v
-            df_vis.at[_idx_v, "_dif_num"]     = _dif_v
-            df_vis.at[_idx_v, "Precio Comp."] = (
+            df_vis_total.at[_idx_v, "_precio_comp"] = _pc_v
+            df_vis_total.at[_idx_v, "_dif_num"]     = _dif_v
+            df_vis_total.at[_idx_v, "Precio Comp."] = (
                 f'<span class="price-pill price-editado">${fmt(_pc_v)}'
                 f'<span class="editado-tag">✎ editado</span></span>'
             )
-            df_vis.at[_idx_v, "Diferencia"] = r_dif(_dif_v)
+            df_vis_total.at[_idx_v, "Diferencia"] = r_dif(_dif_v)
 
-    sku_nombre_map   = df_vis[["_sku","_nombre"]].drop_duplicates("_sku").set_index("_sku")["_nombre"].to_dict()
+    sku_nombre_map   = df_vis_total[["_sku","_nombre"]].drop_duplicates("_sku").set_index("_sku")["_nombre"].to_dict()
     opciones_display = {f"{v}  ({k})": k for k, v in sku_nombre_map.items()}
     opciones_lista   = ["— ninguno —"] + sorted(opciones_display.keys())
     sel_display = st.selectbox("📊 Seleccionar producto para análisis (escribe para buscar)", opciones_lista, index=0, key="sku_selectbox")
     sku_activo  = None if sel_display == "— ninguno —" else opciones_display.get(sel_display)
-    if sku_activo and sku_activo in df_vis["_sku"].values:
-        filas_sku  = df_vis[df_vis["_sku"] == sku_activo].to_dict("records")
+
+    col_rubro, col_emp, col_dif, col_busq = st.columns([1.8, 1.8, 1.8, 2.2])
+    with col_rubro:
+        filtro_rubro = st.multiselect("Rubro", rubros_disponibles, placeholder="Todos los rubros")
+    with col_emp:
+        todas_empresas = sorted({
+            get_empresa(str(row[col]))
+            for _, row in df.iterrows()
+            for col in columnas_comp
+            if pd.notna(row.get(col))
+        })
+        filtro_empresa = st.multiselect("Tienda", todas_empresas, placeholder="Todas las tiendas")
+    with col_dif:
+        filtro_dif = st.selectbox("Diferencia", ["Todos","Nosotros más caros que la competencia","Nosotros más baratos que la competencia","Igual","Sin precio"])
+    with col_busq:
+        busqueda_comp = st.text_input("Buscar SKU o producto", placeholder="Ej: silla wishbone", key="busqueda_competencia")
+
+    df_vis = df_vis_total.copy()
+    if filtro_rubro:    df_vis = df_vis[df_vis["_rubro"].isin(filtro_rubro)]
+    if filtro_empresa:  df_vis = df_vis[df_vis["_empresa"].isin(filtro_empresa)]
+    if filtro_dif == "Nosotros más caros que la competencia":     df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] > 0)]
+    elif filtro_dif == "Nosotros más baratos que la competencia": df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] < 0)]
+    elif filtro_dif == "Igual":       df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] == 0)]
+    elif filtro_dif == "Sin precio":  df_vis = df_vis[df_vis["_precio_comp"].isna()]
+    if busqueda_comp:   df_vis = df_vis[df_vis["_busqueda"].str.contains(busqueda_comp.lower(), na=False)]
+
+    if sku_activo and sku_activo in df_vis_total["_sku"].values:
+        filas_sku  = df_vis_total[df_vis_total["_sku"] == sku_activo].to_dict("records")
         rows_match = df[df["SKU"].astype(str) == str(sku_activo)]
         row_excel  = rows_match.iloc[0].to_dict() if len(rows_match) > 0 else {}
         with st.expander(f"📊 {sku_nombre_map.get(sku_activo, sku_activo)}", expanded=True):
@@ -1905,6 +1835,81 @@ if "df_final" in st.session_state:
                 st.session_state["precios_editados"] = {}
                 _limpiar_todos_precios_editados_sb()
                 st.rerun()
+
+    # ── MONITOREO DE PRECIO FORM (auditoría propia) ─────────────────────────
+    _df_propio = st.session_state.get("df_propio")
+    if _df_propio is not None and not _df_propio.empty:
+        df_propio_vis = _df_propio.copy()
+        igual_p = int((df_propio_vis["_estado"] == "Igual").sum())
+        mayor_p = int((df_propio_vis["_estado"] == "Mayor precio").sum())
+        menor_p = int((df_propio_vis["_estado"] == "Menor precio").sum())
+        sd_p    = int((df_propio_vis["_estado"] == "Sin datos").sum())
+
+        st.markdown('<div class="section-title">🔍 Monitoreo de Precio Form (Auditoría Propia)</div>', unsafe_allow_html=True)
+        st.markdown(f"""
+        <div class="metrics-row">
+            <div class="metric-card green"><div class="metric-label">Igual</div><div class="metric-value" style="color:#1a9e6e">{igual_p}</div><div class="metric-sub">coincide con el consolidado</div></div>
+            <div class="metric-card yellow"><div class="metric-label">Mayor precio</div><div class="metric-value">{mayor_p}</div><div class="metric-sub">publicado &gt; consolidado</div></div>
+            <div class="metric-card red"><div class="metric-label">Menor precio</div><div class="metric-value" style="color:#d93a3a">{menor_p}</div><div class="metric-sub">publicado &lt; consolidado</div></div>
+            <div class="metric-card gray"><div class="metric-label">Sin datos</div><div class="metric-value" style="color:#aaa">{sd_p}</div><div class="metric-sub">falta precio ref. o scrape</div></div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        col_fp1, col_fp2, col_fp3, col_fp4 = st.columns([2, 2, 3, 1.3])
+        with col_fp1:
+            filtro_rubro_p = st.multiselect("Rubro", rubros_disponibles, placeholder="Todos los rubros", key="filtro_rubro_propio")
+        with col_fp2:
+            filtro_estado_p = st.selectbox("Estado", ["Todos", "Mayor precio", "Menor precio", "Igual", "Sin datos"], key="filtro_estado_propio")
+        with col_fp3:
+            busqueda_p = st.text_input("Buscar SKU o producto", placeholder="Ej: silla wishbone", key="busqueda_propio")
+        with col_fp4:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            st.download_button(
+                "⬇ Descargar",
+                data=generar_reporte_propio(_df_propio),
+                file_name=f"auditoria_precio_form_{time.strftime('%Y%m%d_%H%M')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_propio", use_container_width=True,
+            )
+
+        if filtro_rubro_p:            df_propio_vis = df_propio_vis[df_propio_vis["_rubro"].isin(filtro_rubro_p)]
+        if filtro_estado_p != "Todos": df_propio_vis = df_propio_vis[df_propio_vis["_estado"] == filtro_estado_p]
+        if busqueda_p:                 df_propio_vis = df_propio_vis[df_propio_vis["_busqueda"].str.contains(busqueda_p.lower(), na=False)]
+
+        if df_propio_vis.empty:
+            st.markdown('<div class="status-none" style="padding:12px 0 20px">Sin resultados para los filtros seleccionados.</div>', unsafe_allow_html=True)
+        else:
+            filas_html = "".join(
+                f"""<tr style="background:{'var(--surface2)' if i % 2 == 0 else 'var(--surface)'}">
+                    <td style="padding:6px 10px;border-bottom:1px solid var(--gray-line)">{r['Foto']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line)">{r['SKU']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line)">{r['Rubro']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line)">{r['Producto']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line);text-align:center">{r['Precio Esperado']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line);text-align:center">{r['Precio Publicado']}</td>
+                    <td style="padding:8px 10px;border-bottom:1px solid var(--gray-line);text-align:center">{r['Estado']}</td>
+                </tr>"""
+                for i, (_, r) in enumerate(df_propio_vis.iterrows())
+            )
+            st.markdown(f"""
+            <div style="overflow-y:auto;max-height:475px;background:var(--surface);border:1px solid var(--gray-line);border-radius:10px;margin-bottom:24px">
+            <table style="width:100%;border-collapse:collapse;font-size:0.85rem">
+                <thead>
+                    <tr style="background:var(--surface2)">
+                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Foto</th>
+                        <th style="padding:8px 10px;text-align:left;position:sticky;top:0;background:var(--surface2)">SKU</th>
+                        <th style="padding:8px 10px;text-align:left;position:sticky;top:0;background:var(--surface2)">Rubro</th>
+                        <th style="padding:8px 10px;text-align:left;position:sticky;top:0;background:var(--surface2)">Producto</th>
+                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Precio Consolidado</th>
+                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Precio Form Web</th>
+                        <th style="padding:8px 10px;position:sticky;top:0;background:var(--surface2)">Diferencia</th>
+                    </tr>
+                </thead>
+                <tbody>{filas_html}</tbody>
+            </table>
+            </div>
+            """, unsafe_allow_html=True)
+
 else:
     if MODO_VISTA:
         st.markdown("""
