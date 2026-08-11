@@ -1675,38 +1675,6 @@ if "df_final" in st.session_state:
     sel_display = st.selectbox("📊 Seleccionar producto para análisis (escribe para buscar)", opciones_lista, index=0, key="sku_selectbox")
     sku_activo  = None if sel_display == "— ninguno —" else opciones_display.get(sel_display)
 
-    col_rubro, col_emp, col_dif, col_busq = st.columns([1.8, 1.8, 1.8, 2.2])
-    with col_rubro:
-        filtro_rubro = st.multiselect("Rubro", rubros_disponibles, placeholder="Todos los rubros")
-    with col_emp:
-        todas_empresas = sorted({
-            get_empresa(str(row[col]))
-            for _, row in df.iterrows()
-            for col in columnas_comp
-            if pd.notna(row.get(col))
-        })
-        filtro_empresa = st.multiselect("Tienda", todas_empresas, placeholder="Todas las tiendas")
-    with col_dif:
-        filtro_dif = st.selectbox("Diferencia", ["Todos","Nosotros más caros que la competencia","Nosotros más baratos que la competencia","Igual","Sin precio"])
-    with col_busq:
-        busqueda_comp = st.text_input("Buscar SKU o producto", placeholder="Ej: silla wishbone", key="busqueda_competencia")
-
-    df_vis = df_vis_total.copy()
-    if filtro_rubro:    df_vis = df_vis[df_vis["_rubro"].isin(filtro_rubro)]
-    if filtro_empresa:  df_vis = df_vis[df_vis["_empresa"].isin(filtro_empresa)]
-    if filtro_dif == "Nosotros más caros que la competencia":     df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] > 0)]
-    elif filtro_dif == "Nosotros más baratos que la competencia": df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] < 0)]
-    elif filtro_dif == "Igual":       df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] == 0)]
-    elif filtro_dif == "Sin precio":  df_vis = df_vis[df_vis["_precio_comp"].isna()]
-    if busqueda_comp:   df_vis = df_vis[df_vis["_busqueda"].str.contains(busqueda_comp.lower(), na=False)]
-
-    if sku_activo and sku_activo in df_vis_total["_sku"].values:
-        filas_sku  = df_vis_total[df_vis_total["_sku"] == sku_activo].to_dict("records")
-        rows_match = df[df["SKU"].astype(str) == str(sku_activo)]
-        row_excel  = rows_match.iloc[0].to_dict() if len(rows_match) > 0 else {}
-        with st.expander(f"📊 {sku_nombre_map.get(sku_activo, sku_activo)}", expanded=True):
-            render_modal_sku(sku_activo, filas_sku, row_excel)
-
     _df_excel = st.session_state["df_final"].copy()
     for _idx_e, _row_e in _df_excel.iterrows():
         _key_e = (str(_row_e.get("_sku","")), str(_row_e.get("_empresa","")))
@@ -1719,15 +1687,46 @@ if "df_final" in st.session_state:
                 _pf_e = None
             _df_excel.at[_idx_e, "_precio_comp"] = _pc_e
             _df_excel.at[_idx_e, "_dif_num"]     = (_pf_e - _pc_e) if _pf_e else None
-
     _excel_bytes = generar_reporte(_df_excel, df)
-    st.download_button(
-        label="⬇  Descargar Reporte",
-        data=_excel_bytes,
-        file_name=f"reporte_precios_{time.strftime('%Y%m%d_%H%M')}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key=f"dl_{len(_precios_ed)}",
-    )
+
+    col_rubro, col_emp, col_dif, col_dl = st.columns([1.8, 1.8, 1.8, 2.2])
+    with col_rubro:
+        filtro_rubro = st.multiselect("Rubro", rubros_disponibles, placeholder="Todos los rubros")
+    with col_emp:
+        todas_empresas = sorted({
+            get_empresa(str(row[col]))
+            for _, row in df.iterrows()
+            for col in columnas_comp
+            if pd.notna(row.get(col))
+        })
+        filtro_empresa = st.multiselect("Tienda", todas_empresas, placeholder="Todas las tiendas")
+    with col_dif:
+        filtro_dif = st.selectbox("Diferencia", ["Todos","Nosotros más caros que la competencia","Nosotros más baratos que la competencia","Igual","Sin precio"])
+    with col_dl:
+        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        st.download_button(
+            label="⬇  Descargar Reporte",
+            data=_excel_bytes,
+            file_name=f"reporte_precios_{time.strftime('%Y%m%d_%H%M')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"dl_{len(_precios_ed)}",
+            use_container_width=True,
+        )
+
+    df_vis = df_vis_total.copy()
+    if filtro_rubro:    df_vis = df_vis[df_vis["_rubro"].isin(filtro_rubro)]
+    if filtro_empresa:  df_vis = df_vis[df_vis["_empresa"].isin(filtro_empresa)]
+    if filtro_dif == "Nosotros más caros que la competencia":     df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] > 0)]
+    elif filtro_dif == "Nosotros más baratos que la competencia": df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] < 0)]
+    elif filtro_dif == "Igual":       df_vis = df_vis[df_vis["_dif_num"].notna() & (df_vis["_dif_num"] == 0)]
+    elif filtro_dif == "Sin precio":  df_vis = df_vis[df_vis["_precio_comp"].isna()]
+
+    if sku_activo and sku_activo in df_vis_total["_sku"].values:
+        filas_sku  = df_vis_total[df_vis_total["_sku"] == sku_activo].to_dict("records")
+        rows_match = df[df["SKU"].astype(str) == str(sku_activo)]
+        row_excel  = rows_match.iloc[0].to_dict() if len(rows_match) > 0 else {}
+        with st.expander(f"📊 {sku_nombre_map.get(sku_activo, sku_activo)}", expanded=True):
+            render_modal_sku(sku_activo, filas_sku, row_excel)
 
     import os as _os
     _comp_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "table_component")
