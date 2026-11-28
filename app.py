@@ -96,15 +96,29 @@ with st.sidebar:
         st.rerun()
 
 # ── SUPABASE CLIENT ─────────────────────────────────────────────────────────
+_SB_ESTADO = {"cliente": None, "probado": False}
+
 def _get_supabase():
+    """Supabase es opcional: si no está configurado o no responde en 4 segundos, el monitor
+    sigue funcionando solo con los archivos locales (base_precios.xlsx e historial)."""
+    if _SB_ESTADO["probado"]:
+        return _SB_ESTADO["cliente"]
+    _SB_ESTADO["probado"] = True
     try:
-        from supabase import create_client
         url = st.secrets["SUPABASE_URL"]
         key = st.secrets["SUPABASE_KEY"]
-        return create_client(url, key)
+        r = requests.get(f"{url.rstrip('/')}/rest/v1/", headers={"apikey": key}, timeout=4)
+        if r.status_code >= 500:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        from supabase import create_client
+        _SB_ESTADO["cliente"] = create_client(url, key)
     except Exception as e:
-        logger.warning(f"[Supabase] No se pudo conectar: {e}")
-        return None
+        logger.warning(f"[Supabase] no disponible, se usan solo archivos locales: {e}")
+        _SB_ESTADO["cliente"] = None
+    return _SB_ESTADO["cliente"]
+
+RUTA_SNAPSHOT_LOCAL = "ultimo_snapshot.pkl"
+RUTA_EDITADOS_LOCAL = "precios_editados.json"
 
 # ── MODO VISTA ─────────────────────────────────────────────────────────────
 _qp_raw = st.query_params
@@ -114,7 +128,7 @@ MODO_VISTA = (
 )
 MIN_PRECIO      = 1_000
 MAX_PRECIO      = 10_000_000
-MAX_WORKERS     = 8
+MAX_WORKERS     = 6
 REQUEST_TIMEOUT = 20
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -258,6 +272,7 @@ def init_db():
             empresa TEXT, precio INTEGER, estado TEXT
         )
     """)
+    con.execute("CREATE INDEX IF NOT EXISTS idx_hist_sku_url_ts ON historial (sku, url, ts)")
     con.commit(); con.close()
 def guardar_precios(filas: list[dict]):
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -286,6 +301,14 @@ init_db()
 
 # ── SNAPSHOT helpers (Supabase) ─────────────────────────────────────────────
 def guardar_snapshot(df_final: pd.DataFrame, timestamp: str, df_propio: pd.DataFrame = None):
+    # 1) siempre en la carpeta del monitor
+    try:
+        with open(RUTA_SNAPSHOT_LOCAL, "wb") as fh:
+            pickle.dump({"df_final": df_final, "timestamp": timestamp, "df_propio": df_propio}, fh)
+        logger.info("[snapshot] Guardado en archivo local")
+    except Exception as e:
+        logger.warning(f"[snapshot] No se pudo guardar el archivo local: {e}")
+    # 2) además en Supabase, si está disponible (para el modo vista publicado)
     try:
         data_b64 = base64.b64encode(pickle.dumps({"df_final": df_final, "timestamp": timestamp, "df_propio": df_propio})).decode()
         sb = _get_supabase()
@@ -298,7 +321,21 @@ def guardar_snapshot(df_final: pd.DataFrame, timestamp: str, df_propio: pd.DataF
     except Exception as e:
         logger.warning(f"[snapshot] No se pudo guardar: {e}")
 
+def _cargar_snapshot_local() -> tuple:
+    try:
+        if os.path.exists(RUTA_SNAPSHOT_LOCAL):
+            with open(RUTA_SNAPSHOT_LOCAL, "rb") as fh:
+                payload = pickle.load(fh)
+            return payload.get("df_final"), payload.get("timestamp", ""), payload.get("df_propio")
+    except Exception as e:
+        logger.warning(f"[snapshot] No se pudo leer el archivo local: {e}")
+    return None, None, None
+
 def cargar_snapshot() -> tuple:
+    """Último resultado: primero el archivo local de la carpeta; si no existe, Supabase."""
+    local = _cargar_snapshot_local()
+    if local[0] is not None:
+        return local
     try:
         sb = _get_supabase()
         if not sb:
@@ -314,20 +351,38 @@ def cargar_snapshot() -> tuple:
         return None, None, None
 
 # ── PRECIOS EDITADOS en Supabase (persistentes) ────────────────────────────
+def _editados_local_leer() -> dict:
+    try:
+        if os.path.exists(RUTA_EDITADOS_LOCAL):
+            with open(RUTA_EDITADOS_LOCAL, encoding="utf-8") as fh:
+                return {(d["sku"], d["empresa"]): d["precio"] for d in json.load(fh)}
+    except Exception as e:
+        logger.warning(f"[precios_editados] archivo local ilegible: {e}")
+    return {}
+
+def _editados_local_escribir(dic: dict):
+    try:
+        with open(RUTA_EDITADOS_LOCAL, "w", encoding="utf-8") as fh:
+            json.dump([{"sku": k[0], "empresa": k[1], "precio": v} for k, v in dic.items()], fh,
+                      ensure_ascii=False, indent=1)
+    except Exception as e:
+        logger.warning(f"[precios_editados] no se pudo guardar el archivo local: {e}")
+
 def _cargar_precios_editados_sb() -> dict:
+    local = _editados_local_leer()
     try:
         sb = _get_supabase()
         if not sb:
-            return {}
+            return local
         res = sb.table("precios_editados").select("sku,empresa,precio").execute()
-        if not res.data:
-            return {}
-        return {(r["sku"], r["empresa"]): r["precio"] for r in res.data}
+        remoto = {(r["sku"], r["empresa"]): r["precio"] for r in (res.data or [])}
+        return {**remoto, **local}
     except Exception as e:
         logger.warning(f"[precios_editados] No se pudo cargar: {e}")
-        return {}
+        return local
 
 def _guardar_precio_editado_sb(sku: str, empresa: str, precio: int):
+    _loc = _editados_local_leer(); _loc[(sku, empresa)] = precio; _editados_local_escribir(_loc)
     try:
         sb = _get_supabase()
         if not sb:
@@ -341,6 +396,7 @@ def _guardar_precio_editado_sb(sku: str, empresa: str, precio: int):
         logger.warning(f"[precios_editados] No se pudo guardar: {e}")
 
 def _eliminar_precio_editado_sb(sku: str, empresa: str):
+    _loc = _editados_local_leer(); _loc.pop((sku, empresa), None); _editados_local_escribir(_loc)
     try:
         sb = _get_supabase()
         if not sb:
@@ -351,6 +407,7 @@ def _eliminar_precio_editado_sb(sku: str, empresa: str):
         logger.warning(f"[precios_editados] No se pudo eliminar: {e}")
 
 def _limpiar_todos_precios_editados_sb():
+    _editados_local_escribir({})
     try:
         sb = _get_supabase()
         if not sb:
@@ -1032,6 +1089,128 @@ def scrape_producto(url: str) -> ResultadoScrape:
         return _scrape_playwright(url, get_empresa(url))
     return _scrape_con_requests_cached(url)
 
+# ─────────────────────────────────────────────
+# CATÁLOGOS SHOPIFY (form.cl y tiendas Shopify)
+# En vez de abrir cada página de producto (lo que gatilla bloqueos por exceso
+# de consultas), se descarga el catálogo completo de la tienda en pocas
+# consultas (/products.json) y se busca cada link ahí.
+# ─────────────────────────────────────────────
+CATALOGO_MIN_LINKS   = 3      # se usa el catálogo si la tienda tiene al menos N links
+CATALOGO_MAX_PAGINAS = 40     # 40 x 250 = hasta 10.000 productos por tienda
+CATALOGO_SIEMPRE     = ["form.cl"]   # tiendas a las que siempre se les intenta el catálogo
+
+_CATALOGOS = {}   # base -> {handle: producto}, de la última actualización
+
+def resultado_form_por_sku(sku: str, url: str = ""):
+    """Busca el producto Form por su SKU dentro del catálogo de form.cl ya descargado."""
+    sku = str(sku or "").strip().upper()
+    if not sku:
+        return None
+    for base, prods in _CATALOGOS.items():
+        if "form.cl" not in base:
+            continue
+        for prod in prods.values():
+            for v in prod.get("variants") or []:
+                if str(v.get("sku") or "").strip().upper() == sku:
+                    try:
+                        precio = int(round(float(v.get("price"))))
+                    except (TypeError, ValueError):
+                        precio = None
+                    imgs = prod.get("images") or []
+                    link = url or f"{base}/products/{prod.get('handle')}"
+                    return ResultadoScrape(url=link, nombre=limpiar_texto(prod.get("title", "")),
+                                           precio_txt=("$" + fmt(precio)) if precio else None, precio_num=precio,
+                                           imagen=imgs[0].get("src") if imgs else None,
+                                           estado="ok" if precio else "sin_precio", empresa="Nosotros")
+    return None
+
+def _handle_y_variante(url: str):
+    from urllib.parse import parse_qs
+    p = urlparse(url)
+    m = re.search(r"/products/([^/?#]+)", p.path)
+    if not m:
+        return None, None
+    var = parse_qs(p.query).get("variant", [None])[0]
+    return m.group(1).lower(), var
+
+def _descargar_catalogo_shopify(base: str) -> Optional[dict]:
+    """handle -> producto (dict de Shopify). None si la tienda no expone el catálogo."""
+    productos = {}
+    for pagina in range(1, CATALOGO_MAX_PAGINAS + 1):
+        url = f"{base}/products.json?limit=250&page={pagina}"
+        lote = None
+        for espera in (0, 8, 20, 40):          # si la tienda frena, se espera y se reintenta
+            if espera:
+                time.sleep(espera)
+            try:
+                r = _hacer_request_con_reintentos(url)
+                if r.status_code == 200:
+                    lote = r.json().get("products", [])
+                    break
+                if r.status_code == 404:        # la tienda no es Shopify / no expone catálogo
+                    return productos or None
+            except Exception as e:
+                logger.warning(f"[catálogo] {base} página {pagina}: {e}")
+        if lote is None:
+            logger.warning(f"[catálogo] {base}: se cortó en la página {pagina}; el resto se revisa página por página")
+            return productos or None
+        if not lote:
+            break
+        for prod in lote:
+            if prod.get("handle"):
+                productos[prod["handle"].lower()] = prod
+        time.sleep(0.6)
+    logger.info(f"[catálogo] {base}: {len(productos)} productos")
+    if productos:
+        _CATALOGOS[base] = productos
+    return productos or None
+
+def precios_desde_catalogos_shopify(urls) -> dict:
+    """url -> ResultadoScrape, para los links que se encontraron en catálogos Shopify.
+    Los links que no aparezcan en el catálogo quedan fuera y se revisan de la forma normal."""
+    por_tienda = {}
+    for u in urls:
+        if not u or "/products/" not in u:
+            continue
+        p = urlparse(u)
+        por_tienda.setdefault(f"{p.scheme or 'https'}://{p.netloc}", []).append(u)
+    resultado = {}
+    for base, lista in por_tienda.items():
+        dom = urlparse(base).netloc.lower().replace("www.", "")
+        if len(lista) < CATALOGO_MIN_LINKS and not any(d in dom for d in CATALOGO_SIEMPRE):
+            continue
+        catalogo = _descargar_catalogo_shopify(base.replace("http://", "https://"))
+        if not catalogo:
+            continue
+        for u in lista:
+            handle, var_id = _handle_y_variante(u)
+            prod = catalogo.get(handle) if handle else None
+            if not prod:
+                continue
+            variantes = prod.get("variants") or []
+            v = None
+            if var_id:
+                v = next((x for x in variantes if str(x.get("id")) == str(var_id)), None)
+            if v is None:
+                v = next((x for x in variantes if x.get("available")), None) or (variantes[0] if variantes else None)
+            try:
+                precio = int(round(float(v.get("price")))) if v and v.get("price") else None
+            except (TypeError, ValueError):
+                precio = None
+            if precio is not None and not (MIN_PRECIO <= precio <= MAX_PRECIO):
+                precio = None
+            imgs = prod.get("images") or []
+            resultado[u] = ResultadoScrape(
+                url=u, nombre=limpiar_texto(prod.get("title", "")),
+                precio_txt=("$" + fmt(precio)) if precio else None, precio_num=precio,
+                imagen=imgs[0].get("src") if imgs else None,
+                estado="ok" if precio else "sin_precio", empresa=get_empresa(u))
+    return resultado
+
+RONDAS_REINTENTO   = 2
+WORKERS_REINTENTO  = 3
+PAUSA_REINTENTO_S  = 10
+
 def scrape_paralelo(urls, progress_cb=None) -> dict:
     res = {}; done = 0; total = len(urls)
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
@@ -1042,6 +1221,17 @@ def scrape_paralelo(urls, progress_cb=None) -> dict:
             except: res[u] = ResultadoScrape(url=u, estado="error")
             done += 1
             if progress_cb: progress_cb(done / total)
+    for ronda in range(1, RONDAS_REINTENTO + 1):
+        fallidas = [u for u, r in res.items() if r.estado in ("error", "bloqueado")]
+        if not fallidas: break
+        logger.info(f"[reintento {ronda}/{RONDAS_REINTENTO}] {len(fallidas)} links fallaron; reintentando con {WORKERS_REINTENTO} workers")
+        time.sleep(PAUSA_REINTENTO_S)
+        with ThreadPoolExecutor(max_workers=WORKERS_REINTENTO) as ex:
+            fut = {ex.submit(scrape_producto, u): u for u in fallidas}
+            for f in as_completed(fut):
+                u = fut[f]
+                try: res[u] = f.result()
+                except: pass
     return res
 
 # ─────────────────────────────────────────────
@@ -1313,6 +1503,23 @@ def _generar_excel_con_ediciones() -> bytes:
     df_rep = _aplicar_precios_editados_a_df(df_base, precios_editados)
     return generar_reporte(df_rep, df)
 
+# Reporte para la jefatura: se deja en la carpeta compartida de Google Drive
+# ("05 Monitor de precios"), para verlo desde cualquier computador o celular.
+CARPETA_REPORTE_COMPARTIDO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+NOMBRE_REPORTE_COMPARTIDO  = "Monitor de precios - ultima actualizacion.xlsx"
+
+def publicar_reporte_compartido():
+    try:
+        datos = _generar_excel_con_ediciones()
+        ruta = os.path.join(CARPETA_REPORTE_COMPARTIDO, NOMBRE_REPORTE_COMPARTIDO)
+        with open(ruta, "wb") as fh:
+            fh.write(datos)
+        logger.info(f"[reporte] Publicado en {ruta}")
+    except PermissionError:
+        logger.warning("[reporte] No se pudo reemplazar el reporte compartido: está abierto en Excel")
+    except Exception as e:
+        logger.warning(f"[reporte] No se pudo publicar el reporte compartido: {e}")
+
 # ─────────────────────────────────────────────
 # MODAL DE ANÁLISIS SKU
 # ─────────────────────────────────────────────
@@ -1521,6 +1728,14 @@ if MODO_VISTA:
     actualizar = False
 else:
     actualizar = st.button("⟳  Actualizar Precios")
+    # al abrir, mostrar el último resultado guardado en la carpeta (sin esperar a un nuevo scrape)
+    if "df_final" not in st.session_state and not actualizar:
+        _df_snap, _ts_snap, _df_propio_snap = _cargar_snapshot_local()
+        if _df_snap is not None:
+            st.session_state["df_final"]  = _df_snap
+            st.session_state["timestamp"] = _ts_snap
+            st.session_state["df_propio"] = _df_propio_snap
+            st.session_state.setdefault("sku_modal", None)
 st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
@@ -1532,8 +1747,17 @@ if actualizar:
         if pd.notna(row.get("Link_Nuestro")): todas_urls.add(str(row["Link_Nuestro"]))
         for col in columnas_comp:
             if pd.notna(row.get(col)): todas_urls.add(str(row[col]))
-    barra = st.progress(0, text="Scrapeando en paralelo…")
-    cache_res = scrape_paralelo(list(todas_urls), lambda p: barra.progress(p, text=f"Scrapeando… {int(p*100)}%"))
+    barra = st.progress(0, text="Leyendo catálogos de form.cl y tiendas Shopify…")
+    try:
+        cache_catalogo = precios_desde_catalogos_shopify(list(todas_urls))
+    except Exception as e:
+        logger.warning(f"[catálogo] falló, se usa el método normal: {e}")
+        cache_catalogo = {}
+    urls_restantes = [u for u in todas_urls if u not in cache_catalogo]
+    logger.info(f"[catálogo] {len(cache_catalogo)} links resueltos por catálogo; {len(urls_restantes)} se revisan página por página")
+    barra.progress(0, text="Scrapeando en paralelo…")
+    cache_res = scrape_paralelo(urls_restantes, lambda p: barra.progress(p, text=f"Scrapeando… {int(p*100)}%"))
+    cache_res.update(cache_catalogo)
     barra.progress(1.0, text="¡Listo!")
     filas = []; filas_db = []; filas_propio = []
     for _, row in df.iterrows():
@@ -1542,6 +1766,10 @@ if actualizar:
         rubro     = limpiar_texto(row.get("Rubro",""))
         url_form  = str(row.get("Link_Nuestro","")) if pd.notna(row.get("Link_Nuestro")) else ""
         res_form  = cache_res.get(url_form, ResultadoScrape(url=url_form))
+        if res_form.precio_num is None:          # 2º intento: el SKU en el catálogo de form.cl
+            _r_sku = resultado_form_por_sku(sku, url_form)
+            if _r_sku is not None and _r_sku.precio_num:
+                res_form = _r_sku
         filas_db.append({"sku":sku,"url":url_form,"empresa":"Nosotros","precio":res_form.precio_num,"estado":res_form.estado})
 
         precio_ref = row.get("Precio")
@@ -1576,6 +1804,11 @@ if actualizar:
             "Estado":            r_dif_propio(dif_propio),
         })
 
+        # Para comparar con la competencia: si no se pudo leer el precio web, se usa el de la planilla
+        if res_form.precio_num is None and precio_ref:
+            res_form = ResultadoScrape(url=url_form, nombre=res_form.nombre, precio_txt="$" + fmt(precio_ref),
+                                       precio_num=precio_ref, imagen=res_form.imagen, estado="planilla",
+                                       empresa="Nosotros")
         for col in columnas_comp:
             url_comp = str(row.get(col,"")) if pd.notna(row.get(col)) else ""
             if not url_comp: continue
@@ -1628,6 +1861,7 @@ if actualizar:
     st.session_state["timestamp"] = _ts_nuevo
     st.session_state["sku_modal"] = None
     guardar_snapshot(_df_nuevo, _ts_nuevo, st.session_state["df_propio"])
+    publicar_reporte_compartido()
     st.rerun()
 
 # ─────────────────────────────────────────────
@@ -1924,4 +2158,4 @@ else:
             <div class="empty-icon">📊</div>
             <div class="empty-text">Presiona <strong>Actualizar Precios</strong> para comenzar el monitoreo</div>
         </div>
-        """, unsafe_allow_html=True)
+        """, unsafe_allow_html=True)
