@@ -118,6 +118,25 @@ def _get_supabase():
     return _SB_ESTADO["cliente"]
 
 RUTA_SNAPSHOT_LOCAL = "ultimo_snapshot.pkl"
+RUTA_SNAPSHOT_JSON  = "ultimo_snapshot.json"   # este es el que se sube a GitHub junto con base_precios.xlsx
+# En Streamlit Cloud el monitor solo MUESTRA los resultados (revisar ~800 links allá
+# excede la memoria del servidor y form.cl lo bloquea). Los precios se actualizan en el
+# computador y se sube ultimo_snapshot.json + base_precios.xlsx a GitHub.
+EN_LA_NUBE = os.path.exists("/mount/src") or os.environ.get("MONITOR_EN_NUBE", "").strip() == "1"
+
+def _a_json(obj):
+    try:
+        import numpy as _np
+        if isinstance(obj, _np.generic):
+            return obj.item()
+    except Exception:
+        pass
+    return str(obj)
+
+def _df_a_registros(dfx):
+    if dfx is None:
+        return None
+    return json.loads(json.dumps(dfx.to_dict(orient="records"), default=_a_json, allow_nan=True))
 RUTA_EDITADOS_LOCAL = "precios_editados.json"
 
 # ── MODO VISTA ─────────────────────────────────────────────────────────────
@@ -303,6 +322,13 @@ init_db()
 def guardar_snapshot(df_final: pd.DataFrame, timestamp: str, df_propio: pd.DataFrame = None):
     # 1) siempre en la carpeta del monitor
     try:
+        with open(RUTA_SNAPSHOT_JSON, "w", encoding="utf-8") as fh:
+            json.dump({"timestamp": timestamp, "df_final": _df_a_registros(df_final),
+                       "df_propio": _df_a_registros(df_propio)}, fh, ensure_ascii=False, default=_a_json)
+        logger.info("[snapshot] Guardado ultimo_snapshot.json")
+    except Exception as e:
+        logger.warning(f"[snapshot] No se pudo guardar el JSON: {e}")
+    try:
         with open(RUTA_SNAPSHOT_LOCAL, "wb") as fh:
             pickle.dump({"df_final": df_final, "timestamp": timestamp, "df_propio": df_propio}, fh)
         logger.info("[snapshot] Guardado en archivo local")
@@ -322,6 +348,15 @@ def guardar_snapshot(df_final: pd.DataFrame, timestamp: str, df_propio: pd.DataF
         logger.warning(f"[snapshot] No se pudo guardar: {e}")
 
 def _cargar_snapshot_local() -> tuple:
+    try:
+        if os.path.exists(RUTA_SNAPSHOT_JSON):
+            with open(RUTA_SNAPSHOT_JSON, encoding="utf-8") as fh:
+                payload = json.load(fh)
+            dfp = payload.get("df_propio")
+            return (pd.DataFrame(payload.get("df_final") or []), payload.get("timestamp", ""),
+                    pd.DataFrame(dfp) if dfp is not None else None)
+    except Exception as e:
+        logger.warning(f"[snapshot] No se pudo leer ultimo_snapshot.json: {e}")
     try:
         if os.path.exists(RUTA_SNAPSHOT_LOCAL):
             with open(RUTA_SNAPSHOT_LOCAL, "rb") as fh:
@@ -1726,6 +1761,24 @@ if MODO_VISTA:
     </div>
     """, unsafe_allow_html=True)
     actualizar = False
+elif EN_LA_NUBE:
+    actualizar = False
+    if "df_final" not in st.session_state:
+        _df_snap, _ts_snap, _df_propio_snap = _cargar_snapshot_local()
+        if _df_snap is not None and len(_df_snap):
+            st.session_state["df_final"]  = _df_snap
+            st.session_state["timestamp"] = _ts_snap
+            st.session_state["df_propio"] = _df_propio_snap
+            st.session_state.setdefault("sku_modal", None)
+    st.markdown(f"""
+    <div style="display:flex;align-items:center;gap:12px;background:#fdf9e3;border:1.5px solid #F5D000;
+                border-radius:10px;padding:10px 18px;margin-bottom:16px">
+        <span style="font-size:1.3rem">📊</span>
+        <div><span style="font-family:'Syne',sans-serif;font-weight:800;font-size:0.88rem;color:#111">
+            Precios de la última actualización</span>
+        <span style="font-size:0.75rem;color:#5a5a5a;margin-left:10px">
+            Actualizado: <b>{st.session_state.get("timestamp", "—")}</b></span></div>
+    </div>""", unsafe_allow_html=True)
 else:
     actualizar = st.button("⟳  Actualizar Precios")
     # al abrir, mostrar el último resultado guardado en la carpeta (sin esperar a un nuevo scrape)
