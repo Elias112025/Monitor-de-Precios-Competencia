@@ -96,48 +96,15 @@ with st.sidebar:
         st.rerun()
 
 # ── SUPABASE CLIENT ─────────────────────────────────────────────────────────
-_SB_ESTADO = {"cliente": None, "probado": False}
-
 def _get_supabase():
-    """Supabase es opcional: si no está configurado o no responde en 4 segundos, el monitor
-    sigue funcionando solo con los archivos locales (base_precios.xlsx e historial)."""
-    if _SB_ESTADO["probado"]:
-        return _SB_ESTADO["cliente"]
-    _SB_ESTADO["probado"] = True
     try:
+        from supabase import create_client
         url = st.secrets["SUPABASE_URL"]
         key = st.secrets["SUPABASE_KEY"]
-        r = requests.get(f"{url.rstrip('/')}/rest/v1/", headers={"apikey": key}, timeout=4)
-        if r.status_code >= 500:
-            raise RuntimeError(f"HTTP {r.status_code}")
-        from supabase import create_client
-        _SB_ESTADO["cliente"] = create_client(url, key)
+        return create_client(url, key)
     except Exception as e:
-        logger.warning(f"[Supabase] no disponible, se usan solo archivos locales: {e}")
-        _SB_ESTADO["cliente"] = None
-    return _SB_ESTADO["cliente"]
-
-RUTA_SNAPSHOT_LOCAL = "ultimo_snapshot.pkl"
-RUTA_SNAPSHOT_JSON  = "ultimo_snapshot.json"   # este es el que se sube a GitHub junto con base_precios.xlsx
-# En Streamlit Cloud el monitor solo MUESTRA los resultados (revisar ~800 links allá
-# excede la memoria del servidor y form.cl lo bloquea). Los precios se actualizan en el
-# computador y se sube ultimo_snapshot.json + base_precios.xlsx a GitHub.
-EN_LA_NUBE = os.path.exists("/mount/src") or os.environ.get("MONITOR_EN_NUBE", "").strip() == "1"
-
-def _a_json(obj):
-    try:
-        import numpy as _np
-        if isinstance(obj, _np.generic):
-            return obj.item()
-    except Exception:
-        pass
-    return str(obj)
-
-def _df_a_registros(dfx):
-    if dfx is None:
+        logger.warning(f"[Supabase] No se pudo conectar: {e}")
         return None
-    return json.loads(json.dumps(dfx.to_dict(orient="records"), default=_a_json, allow_nan=True))
-RUTA_EDITADOS_LOCAL = "precios_editados.json"
 
 # ── MODO VISTA ─────────────────────────────────────────────────────────────
 _qp_raw = st.query_params
@@ -320,21 +287,6 @@ init_db()
 
 # ── SNAPSHOT helpers (Supabase) ─────────────────────────────────────────────
 def guardar_snapshot(df_final: pd.DataFrame, timestamp: str, df_propio: pd.DataFrame = None):
-    # 1) siempre en la carpeta del monitor
-    try:
-        with open(RUTA_SNAPSHOT_JSON, "w", encoding="utf-8") as fh:
-            json.dump({"timestamp": timestamp, "df_final": _df_a_registros(df_final),
-                       "df_propio": _df_a_registros(df_propio)}, fh, ensure_ascii=False, default=_a_json)
-        logger.info("[snapshot] Guardado ultimo_snapshot.json")
-    except Exception as e:
-        logger.warning(f"[snapshot] No se pudo guardar el JSON: {e}")
-    try:
-        with open(RUTA_SNAPSHOT_LOCAL, "wb") as fh:
-            pickle.dump({"df_final": df_final, "timestamp": timestamp, "df_propio": df_propio}, fh)
-        logger.info("[snapshot] Guardado en archivo local")
-    except Exception as e:
-        logger.warning(f"[snapshot] No se pudo guardar el archivo local: {e}")
-    # 2) además en Supabase, si está disponible (para el modo vista publicado)
     try:
         data_b64 = base64.b64encode(pickle.dumps({"df_final": df_final, "timestamp": timestamp, "df_propio": df_propio})).decode()
         sb = _get_supabase()
@@ -347,30 +299,7 @@ def guardar_snapshot(df_final: pd.DataFrame, timestamp: str, df_propio: pd.DataF
     except Exception as e:
         logger.warning(f"[snapshot] No se pudo guardar: {e}")
 
-def _cargar_snapshot_local() -> tuple:
-    try:
-        if os.path.exists(RUTA_SNAPSHOT_JSON):
-            with open(RUTA_SNAPSHOT_JSON, encoding="utf-8") as fh:
-                payload = json.load(fh)
-            dfp = payload.get("df_propio")
-            return (pd.DataFrame(payload.get("df_final") or []), payload.get("timestamp", ""),
-                    pd.DataFrame(dfp) if dfp is not None else None)
-    except Exception as e:
-        logger.warning(f"[snapshot] No se pudo leer ultimo_snapshot.json: {e}")
-    try:
-        if os.path.exists(RUTA_SNAPSHOT_LOCAL):
-            with open(RUTA_SNAPSHOT_LOCAL, "rb") as fh:
-                payload = pickle.load(fh)
-            return payload.get("df_final"), payload.get("timestamp", ""), payload.get("df_propio")
-    except Exception as e:
-        logger.warning(f"[snapshot] No se pudo leer el archivo local: {e}")
-    return None, None, None
-
 def cargar_snapshot() -> tuple:
-    """Último resultado: primero el archivo local de la carpeta; si no existe, Supabase."""
-    local = _cargar_snapshot_local()
-    if local[0] is not None:
-        return local
     try:
         sb = _get_supabase()
         if not sb:
@@ -386,38 +315,20 @@ def cargar_snapshot() -> tuple:
         return None, None, None
 
 # ── PRECIOS EDITADOS en Supabase (persistentes) ────────────────────────────
-def _editados_local_leer() -> dict:
-    try:
-        if os.path.exists(RUTA_EDITADOS_LOCAL):
-            with open(RUTA_EDITADOS_LOCAL, encoding="utf-8") as fh:
-                return {(d["sku"], d["empresa"]): d["precio"] for d in json.load(fh)}
-    except Exception as e:
-        logger.warning(f"[precios_editados] archivo local ilegible: {e}")
-    return {}
-
-def _editados_local_escribir(dic: dict):
-    try:
-        with open(RUTA_EDITADOS_LOCAL, "w", encoding="utf-8") as fh:
-            json.dump([{"sku": k[0], "empresa": k[1], "precio": v} for k, v in dic.items()], fh,
-                      ensure_ascii=False, indent=1)
-    except Exception as e:
-        logger.warning(f"[precios_editados] no se pudo guardar el archivo local: {e}")
-
 def _cargar_precios_editados_sb() -> dict:
-    local = _editados_local_leer()
     try:
         sb = _get_supabase()
         if not sb:
-            return local
+            return {}
         res = sb.table("precios_editados").select("sku,empresa,precio").execute()
-        remoto = {(r["sku"], r["empresa"]): r["precio"] for r in (res.data or [])}
-        return {**remoto, **local}
+        if not res.data:
+            return {}
+        return {(r["sku"], r["empresa"]): r["precio"] for r in res.data}
     except Exception as e:
         logger.warning(f"[precios_editados] No se pudo cargar: {e}")
-        return local
+        return {}
 
 def _guardar_precio_editado_sb(sku: str, empresa: str, precio: int):
-    _loc = _editados_local_leer(); _loc[(sku, empresa)] = precio; _editados_local_escribir(_loc)
     try:
         sb = _get_supabase()
         if not sb:
@@ -431,7 +342,6 @@ def _guardar_precio_editado_sb(sku: str, empresa: str, precio: int):
         logger.warning(f"[precios_editados] No se pudo guardar: {e}")
 
 def _eliminar_precio_editado_sb(sku: str, empresa: str):
-    _loc = _editados_local_leer(); _loc.pop((sku, empresa), None); _editados_local_escribir(_loc)
     try:
         sb = _get_supabase()
         if not sb:
@@ -442,7 +352,6 @@ def _eliminar_precio_editado_sb(sku: str, empresa: str):
         logger.warning(f"[precios_editados] No se pudo eliminar: {e}")
 
 def _limpiar_todos_precios_editados_sb():
-    _editados_local_escribir({})
     try:
         sb = _get_supabase()
         if not sb:
@@ -1174,7 +1083,7 @@ def _descargar_catalogo_shopify(base: str) -> Optional[dict]:
     for pagina in range(1, CATALOGO_MAX_PAGINAS + 1):
         url = f"{base}/products.json?limit=250&page={pagina}"
         lote = None
-        for espera in (0, 8, 20, 40):          # si la tienda frena, se espera y se reintenta
+        for espera in (0, 5, 15):          # si la tienda frena, se espera y se reintenta
             if espera:
                 time.sleep(espera)
             try:
@@ -1538,23 +1447,6 @@ def _generar_excel_con_ediciones() -> bytes:
     df_rep = _aplicar_precios_editados_a_df(df_base, precios_editados)
     return generar_reporte(df_rep, df)
 
-# Reporte para la jefatura: se deja en la carpeta compartida de Google Drive
-# ("05 Monitor de precios"), para verlo desde cualquier computador o celular.
-CARPETA_REPORTE_COMPARTIDO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-NOMBRE_REPORTE_COMPARTIDO  = "Monitor de precios - ultima actualizacion.xlsx"
-
-def publicar_reporte_compartido():
-    try:
-        datos = _generar_excel_con_ediciones()
-        ruta = os.path.join(CARPETA_REPORTE_COMPARTIDO, NOMBRE_REPORTE_COMPARTIDO)
-        with open(ruta, "wb") as fh:
-            fh.write(datos)
-        logger.info(f"[reporte] Publicado en {ruta}")
-    except PermissionError:
-        logger.warning("[reporte] No se pudo reemplazar el reporte compartido: está abierto en Excel")
-    except Exception as e:
-        logger.warning(f"[reporte] No se pudo publicar el reporte compartido: {e}")
-
 # ─────────────────────────────────────────────
 # MODAL DE ANÁLISIS SKU
 # ─────────────────────────────────────────────
@@ -1761,34 +1653,8 @@ if MODO_VISTA:
     </div>
     """, unsafe_allow_html=True)
     actualizar = False
-elif EN_LA_NUBE:
-    actualizar = False
-    if "df_final" not in st.session_state:
-        _df_snap, _ts_snap, _df_propio_snap = _cargar_snapshot_local()
-        if _df_snap is not None and len(_df_snap):
-            st.session_state["df_final"]  = _df_snap
-            st.session_state["timestamp"] = _ts_snap
-            st.session_state["df_propio"] = _df_propio_snap
-            st.session_state.setdefault("sku_modal", None)
-    st.markdown(f"""
-    <div style="display:flex;align-items:center;gap:12px;background:#fdf9e3;border:1.5px solid #F5D000;
-                border-radius:10px;padding:10px 18px;margin-bottom:16px">
-        <span style="font-size:1.3rem">📊</span>
-        <div><span style="font-family:'Syne',sans-serif;font-weight:800;font-size:0.88rem;color:#111">
-            Precios de la última actualización</span>
-        <span style="font-size:0.75rem;color:#5a5a5a;margin-left:10px">
-            Actualizado: <b>{st.session_state.get("timestamp", "—")}</b></span></div>
-    </div>""", unsafe_allow_html=True)
 else:
     actualizar = st.button("⟳  Actualizar Precios")
-    # al abrir, mostrar el último resultado guardado en la carpeta (sin esperar a un nuevo scrape)
-    if "df_final" not in st.session_state and not actualizar:
-        _df_snap, _ts_snap, _df_propio_snap = _cargar_snapshot_local()
-        if _df_snap is not None:
-            st.session_state["df_final"]  = _df_snap
-            st.session_state["timestamp"] = _ts_snap
-            st.session_state["df_propio"] = _df_propio_snap
-            st.session_state.setdefault("sku_modal", None)
 st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
@@ -1800,14 +1666,13 @@ if actualizar:
         if pd.notna(row.get("Link_Nuestro")): todas_urls.add(str(row["Link_Nuestro"]))
         for col in columnas_comp:
             if pd.notna(row.get(col)): todas_urls.add(str(row[col]))
-    barra = st.progress(0, text="Leyendo catálogos de form.cl y tiendas Shopify…")
+    barra = st.progress(0, text="Leyendo catálogo de form.cl…")
     try:
         cache_catalogo = precios_desde_catalogos_shopify(list(todas_urls))
     except Exception as e:
         logger.warning(f"[catálogo] falló, se usa el método normal: {e}")
         cache_catalogo = {}
     urls_restantes = [u for u in todas_urls if u not in cache_catalogo]
-    logger.info(f"[catálogo] {len(cache_catalogo)} links resueltos por catálogo; {len(urls_restantes)} se revisan página por página")
     barra.progress(0, text="Scrapeando en paralelo…")
     cache_res = scrape_paralelo(urls_restantes, lambda p: barra.progress(p, text=f"Scrapeando… {int(p*100)}%"))
     cache_res.update(cache_catalogo)
@@ -1857,11 +1722,6 @@ if actualizar:
             "Estado":            r_dif_propio(dif_propio),
         })
 
-        # Para comparar con la competencia: si no se pudo leer el precio web, se usa el de la planilla
-        if res_form.precio_num is None and precio_ref:
-            res_form = ResultadoScrape(url=url_form, nombre=res_form.nombre, precio_txt="$" + fmt(precio_ref),
-                                       precio_num=precio_ref, imagen=res_form.imagen, estado="planilla",
-                                       empresa="Nosotros")
         for col in columnas_comp:
             url_comp = str(row.get(col,"")) if pd.notna(row.get(col)) else ""
             if not url_comp: continue
@@ -1914,7 +1774,6 @@ if actualizar:
     st.session_state["timestamp"] = _ts_nuevo
     st.session_state["sku_modal"] = None
     guardar_snapshot(_df_nuevo, _ts_nuevo, st.session_state["df_propio"])
-    publicar_reporte_compartido()
     st.rerun()
 
 # ─────────────────────────────────────────────
