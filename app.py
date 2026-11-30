@@ -41,6 +41,7 @@ import os
 import random
 _playwright_sem = threading.Semaphore(3)
 DB_PATH         = "historial_precios.db"
+RUTA_ULTIMO_RESULTADO = "ultimo_resultado.pkl"
 import base64
 
 # ── AUTENTICACIÓN ─────────────────────────────────────────────────────────────
@@ -1655,6 +1656,23 @@ if MODO_VISTA:
     actualizar = False
 else:
     actualizar = st.button("⟳  Actualizar Precios")
+    # Si la sesión se reinició, recuperar el último resultado (archivo; si no, Supabase)
+    if not actualizar and "df_final" not in st.session_state:
+        _snap = (None, None, None)
+        try:
+            if os.path.exists(RUTA_ULTIMO_RESULTADO):
+                with open(RUTA_ULTIMO_RESULTADO, "rb") as _fh:
+                    _p = pickle.load(_fh)
+                _snap = (_p.get("df_final"), _p.get("timestamp"), _p.get("df_propio"))
+        except Exception as _e:
+            logger.warning(f"[resultado] no se pudo leer el archivo: {_e}")
+        if _snap[0] is None:
+            _snap = cargar_snapshot()
+        if _snap[0] is not None and len(_snap[0]):
+            st.session_state["df_final"]  = _snap[0]
+            st.session_state["timestamp"] = _snap[1]
+            st.session_state["df_propio"] = _snap[2]
+            st.session_state.setdefault("sku_modal", None)
 st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
@@ -1773,6 +1791,14 @@ if actualizar:
     st.session_state["df_propio"] = pd.DataFrame(filas_propio)
     st.session_state["timestamp"] = _ts_nuevo
     st.session_state["sku_modal"] = None
+    # Se guarda el resultado en un archivo para no perderlo si la sesión se reinicia
+    # (en Streamlit Cloud pasa al terminar actualizaciones largas).
+    try:
+        with open(RUTA_ULTIMO_RESULTADO, "wb") as _fh:
+            pickle.dump({"df_final": _df_nuevo, "timestamp": _ts_nuevo,
+                         "df_propio": st.session_state["df_propio"]}, _fh)
+    except Exception as _e:
+        logger.warning(f"[resultado] no se pudo guardar el archivo: {_e}")
     guardar_snapshot(_df_nuevo, _ts_nuevo, st.session_state["df_propio"])
     st.rerun()
 
