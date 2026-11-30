@@ -1084,7 +1084,7 @@ def _descargar_catalogo_shopify(base: str) -> Optional[dict]:
     for pagina in range(1, CATALOGO_MAX_PAGINAS + 1):
         url = f"{base}/products.json?limit=250&page={pagina}"
         lote = None
-        for espera in (0, 5, 15):          # si la tienda frena, se espera y se reintenta
+        for espera in (0, 15, 45, 90):     # si la tienda frena, se espera y se reintenta
             if espera:
                 time.sleep(espera)
             try:
@@ -1104,11 +1104,36 @@ def _descargar_catalogo_shopify(base: str) -> Optional[dict]:
         for prod in lote:
             if prod.get("handle"):
                 productos[prod["handle"].lower()] = prod
-        time.sleep(0.6)
+        time.sleep(3)   # pausa entre páginas: form.cl frena si se piden muy seguidas
     logger.info(f"[catálogo] {base}: {len(productos)} productos")
     if productos:
         _CATALOGOS[base] = productos
     return productos or None
+
+def _producto_js(base: str, handle: str) -> Optional[dict]:
+    """Consulta liviana de un producto (/products/<handle>.js). Devuelve un dict con el
+    mismo formato del catálogo (precios en pesos) o None."""
+    url = f"{base}/products/{handle}.js"
+    for espera in (0, 10, 30):
+        if espera:
+            time.sleep(espera)
+        try:
+            r = _hacer_request_con_reintentos(url)
+        except Exception:
+            continue
+        if r.status_code == 200:
+            try:
+                d = r.json()
+            except Exception:
+                return None
+            variantes = [{"id": v.get("id"), "sku": v.get("sku"), "available": v.get("available"),
+                          "price": (v.get("price") or 0) / 100} for v in d.get("variants") or []]
+            imgs = [{"src": ("https:" + i) if str(i).startswith("//") else i} for i in d.get("images") or []]
+            return {"handle": d.get("handle", handle), "title": d.get("title", ""),
+                    "variants": variantes, "images": imgs}
+        if r.status_code == 404:
+            return None
+    return None
 
 def precios_desde_catalogos_shopify(urls) -> dict:
     """url -> ResultadoScrape, para los links que se encontraron en catálogos Shopify.
@@ -1124,7 +1149,19 @@ def precios_desde_catalogos_shopify(urls) -> dict:
         dom = urlparse(base).netloc.lower().replace("www.", "")
         if len(lista) < CATALOGO_MIN_LINKS and not any(d in dom for d in CATALOGO_SIEMPRE):
             continue
-        catalogo = _descargar_catalogo_shopify(base.replace("http://", "https://"))
+        base_https = base.replace("http://", "https://")
+        catalogo = _descargar_catalogo_shopify(base_https) or {}
+        if "form.cl" in dom:
+            # los productos Form que no alcanzaron a venir en el catálogo se consultan uno a uno (liviano)
+            faltan = {h for h in (_handle_y_variante(u)[0] for u in lista) if h and h not in catalogo}
+            for h in sorted(faltan):
+                prod = _producto_js(base_https, h)
+                if prod:
+                    catalogo[h] = prod
+                time.sleep(0.4)
+            if catalogo:
+                _CATALOGOS[base_https] = catalogo
+            logger.info(f"[catálogo] form.cl: {len(faltan)} productos consultados uno a uno")
         if not catalogo:
             continue
         for u in lista:
